@@ -1,0 +1,390 @@
+{
+ "ahl_ids": [
+  "8483488",
+  "8484195",
+  "8484400",
+  "8484616",
+  "8484497",
+  "8483687",
+  "8482867",
+  "8484933",
+  "8484222",
+  "8484935",
+  "8484790",
+  "8484229",
+  "8484164",
+  "8484393",
+  "8482933",
+  "8483511",
+  "8485080"
+ ],
+ "moves": [],
+ "prospects": {
+  "players": {
+   "8481028": {
+    "goalie": false,
+    "name": "Martin Pospíšil",
+    "nat": "SVK",
+    "org": "CGY"
+   },
+   "8481752": {
+    "goalie": false,
+    "name": "Tomas Mazura",
+    "nat": "CZE",
+    "org": "EDM"
+   },
+   "8482724": {
+    "goalie": false,
+    "name": "Jakub Brabenec",
+    "nat": "CZE",
+    "org": "VGK"
+   },
+   "8482867": {
+    "goalie": true,
+    "name": "Jakub Malek",
+    "nat": "CZE",
+    "org": "NJD"
+   },
+   "8482933": {
+    "goalie": false,
+    "name": "Jakub Demek",
+    "nat": "SVK",
+    "org": "VGK"
+   },
+   "8483468": {
+    "goalie": false,
+    "name": "Jiří Kulich",
+    "nat": "CZE",
+    "org": "BUF"
+   },
+   "8483488": {
+    "goalie": false,
+    "name": "Filip Mešár",
+    "nat": "SVK",
+    "org": "MTL"
+   },
+   "8483511": {
+    "goalie": false,
+    "name": "Matyáš Šapovaliv",
+    "nat": "CZE",
+    "org": "VGK"
+   },
+   "8483609": {
+    "goalie": false,
+    "name": "Adam Klapka",
+    "nat": "CZE",
+    "org": "CGY"
+   },
+   "8483687": {
+    "goalie": false,
+    "name": "Marek Alscher",
+    "nat": "CZE",
+    "org": "FLA"
+   },
+   "8484164": {
+    "goalie": false,
+    "name": "Dalibor Dvorský",
+    "nat": "SVK",
+    "org": "STL"
+   },
+   "8484171": {
+    "goalie": true,
+    "name": "Adam Gajan",
+    "nat": "SVK",
+    "org": "CHI"
+   },
+   "8484195": {
+    "goalie": false,
+    "name": "Martin Misiak",
+    "nat": "SVK",
+    "org": "CHI"
+   },
+   "8484222": {
+    "goalie": false,
+    "name": "Eduard Šalé",
+    "nat": "CZE",
+    "org": "SEA"
+   },
+   "8484229": {
+    "goalie": false,
+    "name": "Jakub Stancl",
+    "nat": "CZE",
+    "org": "STL"
+   },
+   "8484393": {
+    "goalie": false,
+    "name": "Juraj Pekarcik",
+    "nat": "SVK",
+    "org": "STL"
+   },
+   "8484400": {
+    "goalie": false,
+    "name": "Jiri Felcman",
+    "nat": "CZE",
+    "org": "CHI"
+   },
+   "8484497": {
+    "goalie": false,
+    "name": "Maros Jedlicka",
+    "nat": "SVK",
+    "org": "COL"
+   },
+   "8484616": {
+    "goalie": false,
+    "name": "Matyas Melovsky",
+    "nat": "CZE",
+    "org": "NJD"
+   },
+   "8484784": {
+    "goalie": false,
+    "name": "Ondrej Kos",
+    "nat": "CZE",
+    "org": "STL"
+   },
+   "8484790": {
+    "goalie": false,
+    "name": "Adam Jiříček",
+    "nat": "CZE",
+    "org": "STL"
+   },
+   "8484792": {
+    "goalie": false,
+    "name": "Adam Jecho",
+    "nat": "CZE",
+    "org": "STL"
+   },
+   "8484855": {
+    "goalie": false,
+    "name": "Tomas Galvas",
+    "nat": "CZE",
+    "org": "PIT"
+   },
+   "8484933": {
+    "goalie": false,
+    "name": "Mikulas Hovorka",
+    "nat": "CZE",
+    "org": "FLA"
+   },
+   "8484935": {
+    "goalie": false,
+    "name": "Oliver Okuliar",
+    "nat": "SVK",
+    "org": "PIT"
+   },
+   "8485011": {
+    "goalie": true,
+    "name": "Jakub Milota",
+    "nat": "CZE",
+    "org": "NSH"
+   },
+   "8485080": {
+    "goalie": false,
+    "name": "Petr Sikora",
+    "nat": "CZE",
+    "org": "WSH"
+   },
+   "8485096": {
+    "goalie": false,
+    "name": "Jakub Fibigr",
+    "nat": "CZE",
+    "org": "SEA"
+   },
+   "8485367": {
+    "goalie": false,
+    "name": "Adam Benak",
+    "nat": "CZE",
+    "org": "MIN"
+   },
+   "8485410": {
+    "goalie": false,
+    "name": "Vaclav Nestrasil",
+    "nat": "CZE",
+    "org": "CHI"
+   },
+   "8485632": {
+    "goalie": false,
+    "name": "Samuel Jung",
+    "nat": "CZE",
+    "org": "NYR"
+   },
+   "8485633": {
+    "goalie": false,
+    "name": "David Rozsival",
+    "nat": "CZE",
+    "org": "NJD"
+   },
+   "8486071": {
+    "goalie": false,
+    "name": "Adam Nemec",
+    "nat": "SVK",
+    "org": "OTT"
+   },
+   "8486232": {
+    "goalie": false,
+    "name": "Tomas Chrenko",
+    "nat": "SVK",
+    "org": "NYR"
+   },
+   "8486275": {
+    "goalie": true,
+    "name": "Filip Ruzicka",
+    "nat": "CZE",
+    "org": "MIN"
+   }
+  },
+  "updated": "2026-12-19"
+ },
+ "roster": {
+  "8475462": {
+   "goalie": false,
+   "name": "Radko Gudas",
+   "nat": "CZE",
+   "team": "FLA"
+  },
+  "8476292": {
+   "goalie": false,
+   "name": "Ondřej Palát",
+   "nat": "CZE",
+   "team": "NYI"
+  },
+  "8476881": {
+   "goalie": false,
+   "name": "Tomáš Hertl",
+   "nat": "CZE",
+   "team": "VGK"
+  },
+  "8476889": {
+   "goalie": false,
+   "name": "Radek Faksa",
+   "nat": "CZE",
+   "team": "DAL"
+  },
+  "8477956": {
+   "goalie": false,
+   "name": "David Pastrňák",
+   "nat": "CZE",
+   "team": "BOS"
+  },
+  "8478401": {
+   "goalie": false,
+   "name": "Pavel Zacha",
+   "nat": "CZE",
+   "team": "BOS"
+  },
+  "8478416": {
+   "goalie": false,
+   "name": "Erik Černák",
+   "nat": "SVK",
+   "team": "TBL"
+  },
+  "8478435": {
+   "goalie": true,
+   "name": "Daniel Vladař",
+   "nat": "CZE",
+   "team": "PHI"
+  },
+  "8478872": {
+   "goalie": true,
+   "name": "Karel Vejmelka",
+   "nat": "CZE",
+   "team": "UTA"
+  },
+  "8479425": {
+   "goalie": false,
+   "name": "Filip Hronek",
+   "nat": "CZE",
+   "team": "VAN"
+  },
+  "8480039": {
+   "goalie": false,
+   "name": "Martin Nečas",
+   "nat": "CZE",
+   "team": "COL"
+  },
+  "8480078": {
+   "goalie": false,
+   "name": "Filip Chytil",
+   "nat": "CZE",
+   "team": "VAN"
+  },
+  "8480796": {
+   "goalie": false,
+   "name": "Martin Fehérváry",
+   "nat": "SVK",
+   "team": "WSH"
+  },
+  "8480843": {
+   "goalie": true,
+   "name": "Lukáš Dostál",
+   "nat": "CZE",
+   "team": "ANA"
+  },
+  "8481028": {
+   "goalie": false,
+   "name": "Martin Pospíšil",
+   "nat": "SVK",
+   "team": "CGY"
+  },
+  "8482487": {
+   "goalie": true,
+   "name": "Jakub Dobeš",
+   "nat": "CZE",
+   "team": "MTL"
+  },
+  "8482877": {
+   "goalie": false,
+   "name": "Jaroslav Chmelař",
+   "nat": "CZE",
+   "team": "NYR"
+  },
+  "8483460": {
+   "goalie": false,
+   "name": "David Jiříček",
+   "nat": "CZE",
+   "team": "PHI"
+  },
+  "8483468": {
+   "goalie": false,
+   "name": "Jiří Kulich",
+   "nat": "CZE",
+   "team": "BUF"
+  },
+  "8483495": {
+   "goalie": false,
+   "name": "Šimon Nemec",
+   "nat": "SVK",
+   "team": "CGY"
+  },
+  "8483515": {
+   "goalie": false,
+   "name": "Juraj Slafkovský",
+   "nat": "SVK",
+   "team": "MTL"
+  },
+  "8483609": {
+   "goalie": false,
+   "name": "Adam Klapka",
+   "nat": "CZE",
+   "team": "CGY"
+  },
+  "8483669": {
+   "goalie": false,
+   "name": "Adam Sýkora",
+   "nat": "SVK",
+   "team": "NYR"
+  },
+  "8483930": {
+   "goalie": false,
+   "name": "Ivan Ivan",
+   "nat": "CZE",
+   "team": "BOS"
+  },
+  "8485545": {
+   "goalie": true,
+   "name": "Michal Postava",
+   "nat": "CZE",
+   "team": "DET"
+  }
+ },
+ "updated": "2026-12-19"
+}
