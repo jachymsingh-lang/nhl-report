@@ -2,6 +2,7 @@
 """NHL Agent: e-mail o Češích a Slovácích v NHL (odesílání přes Resend)."""
 import datetime as dt
 import html as _html
+import json
 import os
 import re
 import sys
@@ -29,6 +30,12 @@ LATE_CUTOFF = (6, 50)   # automatické spuštění po tomto čase už nic nepos�
 LATE_GAME_MIN = 150     # odhad délky zápasu v minutách (pro sekci pozdních zápasů z minulé noci)
 LIVE_STATES = ("LIVE", "CRIT")
 LANDING_URL = "https://api-web.nhle.com/v1/player/{}/landing"
+PROSPECTS_URL = "https://api-web.nhle.com/v1/prospects/{}"
+STATE_PATH = os.environ.get("STATE_PATH", "state/nhl_state.json")  # stav mezi běhy (soupisky, přesuny, AHL seznam)
+MOVES_KEEP_DAYS = 7     # jak dlouho si pamatujeme přesun NHL/AHL (štítek u jména)
+MOVES_SHOW_DAYS = 3     # jak dlouho je přesun vidět v samostatné sekci e-mailu
+MOVES_SANITY_MAX = 8    # víc změn najednou bereme jako chybu API a nehlásíme je
+PROSPECTS_REFRESH_DAYS = 7
 GAMELOG_URL = "https://api-web.nhle.com/v1/player/{}/game-log/{}/2"
 
 CZ = {
@@ -104,14 +111,19 @@ def stats_get_cz_sk(url, base_params, exp_without_nat):
     return out
 
 
+_ROSTER_CACHE = {}
+
+
 def roster_bios_fallback():
     """Fallback pro soupisky Čechů a Slováků z api-web.nhle.com/v1/roster/{TEAM}/current (bez stats/rest)."""
     rs, rg = [], []
+    failed = 0
     for abbr in TEAMS:
         try:
             data = get_json(ROSTER_URL.format(abbr))
         except Exception as exc:
             print(f"[WARN] Soupiska {abbr} selhala: {exc}", file=sys.stderr)
+            failed += 1
             continue
         for grp in ("forwards", "defensemen"):
             for pl in data.get(grp) or []:
@@ -146,6 +158,7 @@ def roster_bios_fallback():
                 "birthDate": pl.get("birthDate"),
                 "firstSeasonForGameType": None,
             })
+    _ROSTER_CACHE.update(data=(rs, rg), failed=failed)
     return rs, rg
 
 
@@ -375,6 +388,7 @@ def boxscore_day_stats(score, game_date, natmap, fullname):
                         "plusMinus": pl.get("plusMinus") or 0,
                         "shots": pl.get("sog") or 0,
                         "penaltyMinutes": pl.get("pim") or 0,
+                        "powerPlayGoals": pl.get("powerPlayGoals") or 0,
                         "timeOnIcePerGame": secs,
                     })
                     rt_rows.append({
@@ -805,6 +819,12 @@ def build(game_date, score, skaters, goalies, rs, rg, ss, sg, rtm, fom):
             "toi": toi(p.get("timeOnIcePerGame")),
             "rating": skater_rating(p, rtr),
             "season": season_str(p["playerId"], False, ss, sg),
+            "adv": {
+                "ppg": p.get("powerPlayGoals", p.get("ppGoals")),
+                "blk": rtr.get("blockedShots") if rtr else None,
+                "tk": rtr.get("takeaways") if rtr else None,
+                "gv": rtr.get("giveaways") if rtr else None,
+            },
             "p": p,
         })
     for p in goalies:
@@ -1068,6 +1088,7 @@ def upcoming_players(next_date, rs, rg, today):
             "nat": p.get("nationalityCode") or "",
             "team": team,
             "goalie": "goalieFullName" in p,
+            "pid": p.get("playerId"),
         })
 
     out = []
@@ -1231,6 +1252,201 @@ def milestone_facts(ss, career, info, last_night):
     return [t for _, t in cands]
 
 
+
+
+def form_table(by_player, info, game_date, top=8):
+    """Forma bruslařů: bodová série a body za posledních 5 / 10 zápasů (jen hráči, kteří nedávno hráli)."""
+    gd = dt.date.fromisoformat(game_date)
+    out = []
+    for pid, games in by_player.items():
+        if pid not in info or len(games) < 3:
+            continue
+        last = games[-1].get("gameDate")
+        if not last or (gd - dt.date.fromisoformat(last)).days > 10:
+            continue
+        pts = [g.get("points") or 0 for g in games]
+        streak = 0
+        for v in reversed(pts):
+            if v > 0:
+                streak += 1
+            else:
+                break
+        l5, l10 = pts[-5:], pts[-10:]
+        if streak < 2 and sum(l5) < 3:
+            continue
+        s_avg = sum(pts) / len(pts)
+        l5_avg = sum(l5) / len(l5)
+        trend = 1 if l5_avg >= s_avg + 0.25 else (-1 if l5_avg <= s_avg - 0.25 else 0)
+        out.append({"pid": pid, "name": info[pid]["name"], "team": info[pid]["team"], "nat": info[pid]["nat"],
+                    "streak": streak, "l5": sum(l5), "n5": len(l5), "l10": sum(l10), "n10": len(l10), "trend": trend})
+    out.sort(key=lambda r: (-r["l5"], -r["streak"], -r["l10"], r["name"]))
+    return out[:top]
+
+
+# ----------------------------- PŘESUNY NHL <-> AHL, AHL PŘEHLED -----------------------------
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    try:
+        os.makedirs(os.path.dirname(STATE_PATH) or ".", exist_ok=True)
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1, sort_keys=True)
+        print(f"[INFO] Stav uložen do {STATE_PATH}.")
+    except OSError as exc:
+        print(f"[WARN] Stav se nepodařilo uložit: {exc}", file=sys.stderr)
+
+
+def nhl_roster_snapshot():
+    """Aktuální NHL soupisky Čechů a Slováků: ({pid: info}, úplné?)."""
+    if "data" not in _ROSTER_CACHE:
+        roster_bios_fallback()
+    rs, rg = _ROSTER_CACHE.get("data", ([], []))
+    snap = {}
+    for p in rs + rg:
+        if p.get("playerId"):
+            snap[p["playerId"]] = {"name": nm(p.get("skaterFullName") or p.get("goalieFullName") or ""),
+                                   "team": p.get("currentTeamAbbrev") or "", "nat": p.get("nationalityCode") or "",
+                                   "goalie": "goalieFullName" in p}
+    complete = _ROSTER_CACHE.get("failed", 1) == 0 and bool(snap)
+    return snap, complete
+
+
+def league_now(pid, sid):
+    """Kde hráč letos naposledy hrál (liga, klub), podle seasonTotals z player/landing."""
+    data = get_json(LANDING_URL.format(pid))
+    rows = [x for x in (data.get("seasonTotals") or []) if x.get("gameTypeId") == 2]
+    cur = [x for x in rows if str(x.get("season")) == str(sid)]
+    pick = cur[-1] if cur else (rows[-1] if rows else None)
+    if not pick:
+        return None
+    return {"league": pick.get("leagueAbbrev"), "club": (pick.get("teamName") or {}).get("default") or ""}
+
+
+def detect_moves(current, complete, state, today_iso, sid):
+    """Porovná dnešní NHL soupisku s uloženou z minula: povolání, odchody a změny týmu."""
+    today = dt.date.fromisoformat(today_iso)
+    prev = state.get("roster") or {}
+    prev_ahl = set(str(x) for x in (state.get("ahl_ids") or []))
+    kept = [m for m in (state.get("moves") or [])
+            if (today - dt.date.fromisoformat(m["date"])).days <= MOVES_KEEP_DAYS]
+    new = []
+    if prev and complete:
+        for pid, c in current.items():
+            old = prev.get(str(pid))
+            base = {"pid": pid, "name": c["name"], "nat": c["nat"], "date": today_iso}
+            if not old:
+                new.append({**base, "type": "up", "team": c["team"], "from_ahl": str(pid) in prev_ahl})
+            elif old.get("team") and c["team"] and old["team"] != c["team"]:
+                new.append({**base, "type": "trade", "team": c["team"], "from": old["team"]})
+        for pid_s, old in prev.items():
+            if int(pid_s) not in current:
+                new.append({"pid": int(pid_s), "name": old.get("name", ""), "nat": old.get("nat", ""), "date": today_iso,
+                            "type": "down", "team": old.get("team", "")})
+        if len(new) > MOVES_SANITY_MAX:
+            print(f"[WARN] Podezřele moc změn soupisek najednou ({len(new)}), přesuny nehlásím.", file=sys.stderr)
+            new = []
+    where = _fetch_many(lambda pid: league_now(pid, sid), [m["pid"] for m in new if m["type"] in ("up", "down")])
+    for m in new:
+        w = where.get(m["pid"])
+        if w:
+            m["league"], m["club"] = w.get("league"), w.get("club")
+    return kept + new, new
+
+
+def move_text(m):
+    t, team = m["type"], tn(m.get("team") or "")
+    if t == "up":
+        src = "povolán z AHL" if m.get("from_ahl") else "nově v NHL soupisce (povolání, smlouva nebo trade)"
+        return f"⬆️ {m['name']} ({team}): {src}"
+    if t == "down":
+        lg, club = m.get("league"), m.get("club")
+        if lg == "AHL":
+            where = f"poslán do AHL ({club})" if club else "poslán do AHL"
+        elif lg and lg != "NHL":
+            where = f"odešel z NHL do {lg}" + (f" ({club})" if club else "")
+        else:
+            where = "už není v NHL soupisce"
+        return f"⬇️ {m['name']} ({team}): {where}"
+    return f"↔️ {m['name']}: změna týmu {tn(m.get('from') or '')} → {team}"
+
+
+def fetch_prospects():
+    """Čeští a slovenští prospekti z api-web (kandidáti na AHL přehled)."""
+    got = _fetch_many(lambda abbr: get_json(PROSPECTS_URL.format(abbr)), list(TEAMS))
+    out = {}
+    for abbr, data in got.items():
+        for grp, goalie in (("forwards", False), ("defensemen", False), ("goalies", True)):
+            for pl in (data or {}).get(grp) or []:
+                if pl.get("birthCountry") not in NAT_CODES or not pl.get("id"):
+                    continue
+                fn = ((pl.get("firstName") or {}).get("default") or "").strip()
+                ln = ((pl.get("lastName") or {}).get("default") or "").strip()
+                out[str(pl["id"])] = {"name": nm(f"{fn} {ln}".strip()), "org": abbr,
+                                      "nat": pl["birthCountry"], "goalie": goalie}
+    return out
+
+
+def ahl_season_line(pid, sid):
+    """Sezónní součty hráče v AHL (jen základní část) z player/landing."""
+    data = get_json(LANDING_URL.format(pid))
+    rows = [x for x in (data.get("seasonTotals") or [])
+            if x.get("gameTypeId") == 2 and x.get("leagueAbbrev") == "AHL" and str(x.get("season")) == str(sid)]
+    if not rows:
+        return None
+    gp = sum(num(x.get("gamesPlayed")) or 0 for x in rows)
+    if gp == 0:
+        return None
+    last = rows[-1]
+    out = {"goalie": data.get("position") == "G", "gp": gp,
+           "club": (last.get("teamName") or {}).get("default") or "AHL"}
+    if out["goalie"]:
+        out.update(w=sum(num(x.get("wins")) or 0 for x in rows), sv=last.get("savePctg"), gaa=last.get("goalsAgainstAvg"))
+    else:
+        g = sum(num(x.get("goals")) or 0 for x in rows)
+        a = sum(num(x.get("assists")) or 0 for x in rows)
+        out.update(g=g, a=a, p=sum(num(x.get("points")) if x.get("points") is not None else 0 for x in rows) or g + a)
+    return out
+
+
+def ahl_overview(state, current_nhl, sid, today_iso):
+    """AHL v kostce: sezónní čísla Čechů a Slováků, kteří letos hráli v AHL (zdroj: NHL prospekti + minulý NHL soupis)."""
+    today = dt.date.fromisoformat(today_iso)
+    pros = state.get("prospects") or {}
+    players = pros.get("players") or {}
+    updated = pros.get("updated")
+    stale = not players or not updated or (today - dt.date.fromisoformat(updated)).days >= PROSPECTS_REFRESH_DAYS
+    if stale:
+        fresh = fetch_prospects()
+        if fresh:
+            players, updated = fresh, today_iso
+            print(f"[INFO] Prospekti CZ/SK obnoveni: {len(players)} hráčů.")
+        else:
+            print("[WARN] Seznam prospektů se nepodařilo načíst, používám starý (nebo žádný).", file=sys.stderr)
+    cand = dict(players)
+    for pid_s, old in (state.get("roster") or {}).items():
+        cand.setdefault(pid_s, {"name": old.get("name", ""), "org": old.get("team", ""),
+                                "nat": old.get("nat", ""), "goalie": old.get("goalie", False)})
+    got = _fetch_many(lambda pid: ahl_season_line(pid, sid), list(cand))
+    sk, gk, ids = [], [], []
+    for pid_s, line in got.items():
+        if not line:
+            continue
+        meta = cand[pid_s]
+        row = {**line, "name": meta["name"], "org": meta.get("org") or "", "nat": meta.get("nat") or "",
+               "now_nhl": int(pid_s) in current_nhl}
+        ids.append(pid_s)
+        (gk if line["goalie"] else sk).append(row)
+    sk.sort(key=lambda r: (-(r.get("p") or 0), -(r.get("g") or 0), r["name"]))
+    gk.sort(key=lambda r: (-(r.get("w") or 0), r["name"]))
+    return sk, gk, ids, {"updated": updated, "players": players}
 
 
 def best_line_of_week(by_player, g_hist, info, goalie_info, game_date):
@@ -1519,7 +1735,8 @@ def preheader_text(stats, rows, upcoming):
     return " · ".join(parts)
 
 
-def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young, not_played, late=None, late_date=None, top_scorers=None, line_of_week=None):
+def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young, not_played, late=None, late_date=None, top_scorers=None, line_of_week=None, extras=None):
+    ex = extras or {}
     e = lambda s: _html.escape(str(s if s is not None else ""))
     C = dict(bg="#0b1220", card="#111a2e", line="#1f2b45", text="#e6ecf5", mute="#8a9bb8",
              acc="#38bdf8", win="#22c55e", loss="#ef4444", gold="#fbbf24")
@@ -1608,7 +1825,9 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
     body = ""
     for r in rows:
         name_cell = (f"<b>{e(r['name'])}</b>" + ("<br><small>brankář</small>" if r["goalie"] else "")
-                     + (f'<br><small style="color:{C["gold"]};">⏳ živě, průběžný stav</small>' if r.get("live") else ""))
+                     + (f'<br><small style="color:{C["gold"]};">⏳ živě, průběžný stav</small>' if r.get("live") else "")
+                     + (f'<br><small style="color:{C["win"]};font-weight:800;">⬆️ {e(ex["badges"][r["p"].get("playerId")])}</small>'
+                        if (ex.get("badges") or {}).get(r["p"].get("playerId")) else ""))
         body += ("<tr>" + td(name_cell, "left")
                  + td(f'{FLAG.get(r["nat"], "")} {e(r["nat"])}', "left") + td(f'{e(r["team"])} vs {e(r["opp"])}', "left")
                  + td(e(r["res"]) + wl_of(r)) + td(e(r["g"])) + td(e(r["a"])) + td(f"<b>{e(r['b'])}</b>") + td(e(r["pm"]))
@@ -1778,7 +1997,9 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
         for u in upcoming:
             lines = "".join(
                 f'<div style="font-size:13px;color:{C["text"]};padding:4px 0;">{FLAG.get(x["nat"], "")} <b>{e(x["name"])}</b> '
-                f'<span style="color:{C["mute"]};">· {e(tn(x["team"]))}{" · brankář" if x["goalie"] else ""}</span></div>'
+                f'<span style="color:{C["mute"]};">· {e(tn(x["team"]))}{" · brankář" if x["goalie"] else ""}'
+                f'{(" · " + e(x["season"])) if x.get("season") and x["season"] != "–" else ""}'
+                f'{(" · " + e(x["form"])) if x.get("form") else ""}</span></div>'
                 for x in u["players"])
             when = f'{e(u["time"])}' + (' <span style="font-size:11px;color:#a78bfa;font-weight:600;">v noci</span>' if u["night"] else "")
             ucards += (f'<div style="background:{C["bg"]};border:1px solid {C["line"]};border-radius:12px;padding:14px;margin-bottom:10px;">'
@@ -1790,6 +2011,78 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
     else:
         upcoming_html = f'<p style="color:{C["mute"]};margin:0;">Dnes žádný Čech ani Slovák nehraje.</p>'
     today = sec("Dnes hrají", upcoming_html, C["win"])
+
+    # --- přesuny NHL <-> AHL
+    moves_html = ""
+    if ex.get("moves"):
+        mitems = ""
+        for m in ex["moves"]:
+            fresh = m.get("date") == game_date or m.get("is_new")
+            col = C["win"] if m["type"] == "up" else (C["loss"] if m["type"] == "down" else C["gold"])
+            mitems += (f'<div style="padding:8px 12px;background:{C["bg"]};border-left:3px solid {col};border-radius:8px;'
+                       f'margin-bottom:8px;font-size:14px;line-height:1.5;color:{C["text"]};">'
+                       f'{FLAG.get(m.get("nat"), "")} {e(move_text(m))}'
+                       f'<span style="color:{C["mute"]};font-size:11px;"> · {e(cz_date(m["date"]))}</span></div>')
+        moves_html = sec("🔁 Přesuny NHL ↔ AHL", mitems + f'<div style="font-size:11px;color:{C["mute"]};line-height:1.5;">'
+                         f'Podle změn v NHL soupiskách oproti včerejšku. Důvod (zranění, waivers, farma) API neuvádí.</div>', "#f59e0b")
+
+    # --- pokročilé údaje
+    adv_html = ""
+    adv_rows = [r for r in rows if not r["goalie"] and r.get("adv")]
+    if adv_rows:
+        dash = lambda v: "–" if v is None else e(v)
+        arows = ""
+        for r in adv_rows:
+            a = r["adv"]
+            tkgv = f'{dash(a["tk"])} / {dash(a["gv"])}' if (a.get("tk") is not None or a.get("gv") is not None) else "–"
+            arows += ("<tr>" + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b><br><span style="font-size:11px;color:{C["mute"]};">{e(tn(r["team"]))}</span>', "left")
+                      + td(e(r["toi"])) + td(e(r["shots"])) + td(dash(a.get("ppg"))) + td(e(r["hits"]))
+                      + td(dash(a.get("blk"))) + td(tkgv) + "</tr>")
+        atable = (f'<table width="100%" style="border-collapse:collapse;"><tr>{th("Hráč","left")}{th("Čas")}{th("Střely")}{th("PP góly")}'
+                  f'{th("Hity")}{th("Bloky")}{th("Zisky / ztráty")}</tr>{arows}</table>'
+                  f'<div style="font-size:11px;color:{C["mute"]};margin-top:8px;line-height:1.5;">Čas = čas na ledě, PP góly = góly v přesilovce, '
+                  f'Zisky / ztráty = takeaways / giveaways. Chybějící údaj = API ho k zápasu nevrátilo.</div>')
+        adv_html = sec("📊 Pokročilé údaje", f'<div style="overflow-x:auto;">{atable}</div>', "#38bdf8")
+
+    # --- forma hráčů
+    form_html = ""
+    if ex.get("form"):
+        frows = ""
+        for r in ex["form"]:
+            arrow = (f'<span style="color:{C["win"]};">▲</span>' if r["trend"] > 0
+                     else (f'<span style="color:{C["loss"]};">▼</span>' if r["trend"] < 0 else f'<span style="color:{C["mute"]};">–</span>'))
+            streak = f'🔥 {r["streak"]} zápasů v řadě' if r["streak"] >= 2 else "–"
+            frows += ("<tr>" + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b> <span style="color:{C["mute"]};font-size:11px;">· {e(tn(r["team"]))}</span>', "left")
+                      + td(streak) + td(f'<b>{r["l5"]}</b> b / {r["n5"]} z') + td(f'{r["l10"]} b / {r["n10"]} z') + td(arrow) + "</tr>")
+        ftable = (f'<table width="100%" style="border-collapse:collapse;"><tr>{th("Hráč","left")}{th("Bodová série")}{th("Posledních 5")}'
+                  f'{th("Posledních 10")}{th("Forma")}</tr>{frows}</table>'
+                  f'<div style="font-size:11px;color:{C["mute"]};margin-top:8px;line-height:1.5;">Forma ▲ = posledních 5 zápasů lepší než sezónní průměr, '
+                  f'▼ = horší. Série = zápasy v řadě aspoň s jedním bodem.</div>')
+        form_html = sec("📈 Forma hráčů", f'<div style="overflow-x:auto;">{ftable}</div>', "#f472b6")
+
+    # --- AHL v kostce
+    ahl_html = ""
+    if ex.get("ahl_sk") or ex.get("ahl_g"):
+        pct = lambda v: (f'{float(v) * 100:.1f}'.replace(".", ",") + " %") if v is not None and float(v) <= 1 else (f'{v}' if v is not None else "–")
+        arows = ""
+        for r in ex.get("ahl_sk") or []:
+            now = f' <span style="color:{C["win"]};font-size:10px;font-weight:800;">TEĎ V NHL</span>' if r.get("now_nhl") else ""
+            arows += ("<tr>" + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b>{now}', "left") + td(e(r["club"]), "left")
+                      + td(e(tn(r["org"])) if r["org"] else "–", "left") + td(e(r["gp"])) + td(f'{r["g"]}+{r["a"]}') + td(f'<b>{r["p"]}</b>') + "</tr>")
+        atab = (f'<table width="100%" style="border-collapse:collapse;"><tr>{th("Hráč","left")}{th("AHL klub","left")}{th("NHL org.","left")}'
+                f'{th("Z")}{th("G+A")}{th("B")}</tr>{arows}</table>') if arows else ""
+        grows = ""
+        for r in ex.get("ahl_g") or []:
+            gaa = f'{float(r["gaa"]):.2f}'.replace(".", ",") if r.get("gaa") is not None else "–"
+            now = f' <span style="color:{C["win"]};font-size:10px;font-weight:800;">TEĎ V NHL</span>' if r.get("now_nhl") else ""
+            grows += ("<tr>" + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b>{now}', "left") + td(e(r["club"]), "left")
+                      + td(e(r["gp"])) + td(e(r["w"])) + td(pct(r.get("sv"))) + td(gaa) + "</tr>")
+        gtab = (f'<div style="font-size:11px;color:{C["mute"]};margin:12px 0 4px;text-transform:uppercase;letter-spacing:1px;">Brankáři</div>'
+                f'<table width="100%" style="border-collapse:collapse;"><tr>{th("Hráč","left")}{th("AHL klub","left")}{th("Z")}{th("V")}'
+                f'{th("Úspěšnost")}{th("GAA")}</tr>{grows}</table>') if grows else ""
+        ahl_note = (f'<div style="font-size:11px;color:{C["mute"]};margin-top:8px;line-height:1.5;">Jen sezónní součty základní části, bez zápasů po zápasech. '
+                    f'Seznam vychází z prospektů NHL klubů a hráčů, kteří byli v NHL soupisce, takže může chybět hráč bez NHL smlouvy.</div>')
+        ahl_html = sec("🧊 AHL v kostce · sezóna", f'<div style="overflow-x:auto;">{atab}{gtab}</div>' + ahl_note, "#94a3b8")
 
     def team_row(abbr, score, win):
         nc = C["text"] if win else C["mute"]
@@ -1818,7 +2111,7 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
             + preheader +
             f'<table width="100%" style="background:{C["bg"]};"><tr><td align="center" style="padding:24px 12px;">'
             f'<table width="100%" style="max-width:720px;border-collapse:collapse;">'
-            + header + summary + perf + late_html + young_html + board + scorers_html + absent_html + line_html + week + today + night
+            + header + summary + moves_html + perf + adv_html + form_html + late_html + young_html + board + scorers_html + absent_html + line_html + week + today + night + ahl_html
             + f'<tr><td style="font-size:11px;color:{C["mute"]};text-align:center;padding-top:4px;">Data: veřejné NHL API · odesláno automaticky v {SEND_HOUR:02d}:{SEND_MINUTE:02d} (Europe/Prague)</td></tr>'
             f'</table></td></tr></table></body></html>')
 
@@ -1962,6 +2255,27 @@ def log_quick_check(rows, rs, rg, ss, sg, lb, top_scorers, line_of_week, expect_
         say("[CHECK] Lajna týdne: nevygenerována (není sobota ani WEEKLY=1), to je v pořádku.")
 
 
+def log_extras_check(extras, roster_ok, had_state, html_body):
+    def say(msg, warn=False):
+        print(msg, file=sys.stderr if warn else sys.stdout)
+
+    form = extras.get("form") or []
+    say(f"[CHECK] Forma hráčů: {len(form)} řádků, v HTML: {'ano' if 'Forma hráčů' in html_body else 'ne'}.")
+    if not form:
+        say("[CHECK][WARN] Forma hráčů je prázdná (chybí historie zápasů, nebo nikdo nesplňuje kritéria).", warn=True)
+    say(f"[CHECK] Pokročilé údaje v HTML: {'ano' if 'Pokročilé údaje' in html_body else 'ne (nikdo nehrál)'}.")
+    if not had_state:
+        say("[CHECK] Přesuny NHL/AHL: žádný uložený stav (první běh nebo se stav neukládá), přesuny se začnou hlásit od příště.")
+    elif not roster_ok:
+        say("[CHECK][WARN] Přesuny NHL/AHL: soupisky se nenačetly kompletně, přesuny tento den nehlásím.", warn=True)
+    else:
+        say(f"[CHECK] Přesuny NHL/AHL: {len(extras.get('moves') or [])} zobrazených změn.")
+    n_sk, n_g = len(extras.get("ahl_sk") or []), len(extras.get("ahl_g") or [])
+    say(f"[CHECK] AHL přehled: {n_sk} bruslařů, {n_g} brankářů, v HTML: {'ano' if 'AHL v kostce' in html_body else 'ne'}.")
+    if not (n_sk or n_g):
+        say("[CHECK][WARN] AHL přehled je prázdný (seznam prospektů nebo landing nic nevrátil).", warn=True)
+
+
 def main():
     now = dt.datetime.now(PRAGUE)
     if os.environ.get("SCHEDULED_SEND") == "1" and (now.hour, now.minute) >= LATE_CUTOFF:
@@ -2062,6 +2376,38 @@ def main():
         print(f"[INFO] Pozdní zápasy z minulé noci: {len(late)} řádků.")
 
     upcoming = upcoming_players(next_date, rs, rg, now.date())
+    for u in upcoming:
+        for x in u["players"]:
+            pid = x.get("pid")
+            x["season"] = season_str(pid, x["goalie"], ss, sg) if pid else "–"
+            gms = by_player.get(pid) or []
+            if gms and not x["goalie"]:
+                l5 = [g_.get("points") or 0 for g_ in gms[-5:]]
+                x["form"] = f"posl. {len(l5)} z: {sum(l5)} b"
+
+    extras = {}
+    state = load_state()
+    today_iso = now.date().isoformat()
+    roster_ok, current_nhl, moves_all, ahl_state, ahl_ids = False, {}, [], state.get("prospects") or {}, []
+    try:
+        current_nhl, roster_ok = nhl_roster_snapshot()
+        moves_all, moves_new = detect_moves(current_nhl, roster_ok, state, today_iso, sid)
+        new_ids = {m["pid"] for m in moves_new}
+        today_d = now.date()
+        extras["moves"] = [{**m, "is_new": m["pid"] in new_ids} for m in moves_all
+                           if (today_d - dt.date.fromisoformat(m["date"])).days <= MOVES_SHOW_DAYS]
+        extras["badges"] = {m["pid"]: "nově v NHL" for m in moves_all if m["type"] == "up"}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] Přesuny NHL/AHL se nepodařilo zjistit: {exc}", file=sys.stderr)
+    try:
+        sk_a, g_a, ahl_ids, ahl_state = ahl_overview(state, current_nhl, sid, today_iso)
+        extras["ahl_sk"], extras["ahl_g"] = sk_a, g_a
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] AHL přehled se nepodařilo sestavit: {exc}", file=sys.stderr)
+    try:
+        extras["form"] = form_table(by_player, info, game_date) if by_player else []
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] Forma hráčů se nepodařila sestavit: {exc}", file=sys.stderr)
     paras, facts = article(game_date, games, cards, rows, not_played)
     facts = (mile + form + facts)[:8]
     stats = {
@@ -2071,9 +2417,10 @@ def main():
     }
     compact = compact_text(game_date, rows, upcoming, lb, top_scorers, line_of_week)
     html_body = to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young, not_played,
-                        late, prev_date, top_scorers, line_of_week)
+                        late, prev_date, top_scorers, line_of_week, extras)
     subject = f"🏒 NHL report — {cz_date(game_date)}"
     log_quick_check(rows, rs, rg, ss, sg, lb, top_scorers, line_of_week, is_saturday_week, html_body)
+    log_extras_check(extras, roster_ok, bool(state.get("roster")), html_body)
     if os.environ.get("DRY_RUN") == "1":
         open("preview.html", "w", encoding="utf-8").write(html_body)
         print(compact)
@@ -2083,6 +2430,9 @@ def main():
     send_at = scheduled_time(dt.datetime.now(PRAGUE)) if scheduled else None
     idem = f"nhl-report-{game_date}" if scheduled else None
     sent = send_mail(subject, html_body, compact, send_at, idem)
+    if sent and not os.environ.get("DATE") and current_nhl:
+        save_state({"roster": ({str(k): v for k, v in current_nhl.items()} if roster_ok else (state.get("roster") or {})),
+                    "moves": moves_all, "prospects": ahl_state, "ahl_ids": ahl_ids, "updated": today_iso})
     if not sent:
         print("Report pro tento den už byl dříve odeslán nebo naplánován, nic dalšího se neposílá.")
     else:
