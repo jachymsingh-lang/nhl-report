@@ -7,6 +7,7 @@ import re
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from zoneinfo import ZoneInfo
 
 import requests
@@ -27,6 +28,8 @@ STATS_GRACE_MIN = 8     # po dohrání všech zápasů tolik minut čeká na sta
 LATE_CUTOFF = (6, 50)   # automatické spuštění po tomto čase už nic neposílá (report by přišel pozdě)
 LATE_GAME_MIN = 150     # odhad délky zápasu v minutách (pro sekci pozdních zápasů z minulé noci)
 LIVE_STATES = ("LIVE", "CRIT")
+LANDING_URL = "https://api-web.nhle.com/v1/player/{}/landing"
+GAMELOG_URL = "https://api-web.nhle.com/v1/player/{}/game-log/{}/2"
 
 CZ = {
     'Martin Necas': 'Martin Nečas', 'David Pastrnak': 'David Pastrňák', 'Lukas Dostal': 'Lukáš Dostál',
@@ -452,33 +455,165 @@ def season_maps(game_date):
 
 
 def merge_season_from_history(ss, sg, sk_hist, g_hist):
-    """Doplní sezónní součty z historie, pokud stats/summary vrátí prázdno nebo chybí hráči."""
-    if not ss:
-        agg = {}
-        for r in sk_hist or []:
-            pid = r.get("playerId")
-            if not pid:
+    """Doplní nebo opraví sezónní součty z historie zápasů po jednotlivých hráčích.
+
+    Dřív se historie použila jen tehdy, když byla mapa sezóny úplně prázdná. Teď se hráč doplní,
+    pokud v mapě chybí, nebo pokud má historie víc zápasů než stats/summary (zpožděná data)."""
+    filled_sk = filled_g = 0
+    agg = {}
+    for r in sk_hist or []:
+        pid = r.get("playerId")
+        if not pid:
+            continue
+        x = agg.setdefault(pid, {"gp": 0, "g": 0, "a": 0, "p": 0, "ids": set()})
+        gid = r.get("gameId")
+        if gid is not None:
+            if gid in x["ids"]:
                 continue
-            x = agg.setdefault(pid, {"gp": 0, "g": 0, "a": 0, "p": 0})
-            x["gp"] += 1
-            g = r.get("goals") or 0
-            a = r.get("assists") or 0
-            x["g"] += g
-            x["a"] += a
-            x["p"] += (r.get("points") if r.get("points") is not None else g + a)
-        ss.update(agg)
-    if not sg:
-        agg_g = {}
-        for r in g_hist or []:
-            pid = r.get("playerId")
-            if not pid:
+            x["ids"].add(gid)
+        g = r.get("goals") or 0
+        a = r.get("assists") or 0
+        x["gp"] += 1
+        x["g"] += g
+        x["a"] += a
+        x["p"] += (r.get("points") if r.get("points") is not None else g + a)
+    for pid, x in agg.items():
+        cur = ss.get(pid)
+        if not cur or (cur.get("gp") or 0) < x["gp"]:
+            ss[pid] = {k: v for k, v in x.items() if k != "ids"}
+            filled_sk += 1
+
+    agg_g = {}
+    for r in g_hist or []:
+        pid = r.get("playerId")
+        if not pid:
+            continue
+        x = agg_g.setdefault(pid, {"gp": 0, "w": 0, "saves": 0, "sa": 0, "ids": set()})
+        gid = r.get("gameId")
+        if gid is not None:
+            if gid in x["ids"]:
                 continue
-            x = agg_g.setdefault(pid, {"gp": 0, "w": 0, "saves": 0, "sa": 0})
-            x["gp"] += 1
-            x["w"] += 1 if (r.get("wins") or r.get("decision") == "W") else 0
-            x["saves"] += r.get("saves") or 0
-            x["sa"] += r.get("shotsAgainst") or 0
-        sg.update(agg_g)
+            x["ids"].add(gid)
+        x["gp"] += 1
+        x["w"] += 1 if (r.get("wins") or r.get("decision") == "W") else 0
+        x["saves"] += r.get("saves") or 0
+        x["sa"] += r.get("shotsAgainst") or 0
+    for pid, x in agg_g.items():
+        cur = sg.get(pid)
+        if not cur or (cur.get("gp") or 0) < x["gp"]:
+            sg[pid] = {k: v for k, v in x.items() if k != "ids"}
+            filled_g += 1
+    if filled_sk or filled_g:
+        print(f"[INFO] Sezóna doplněna z historie zápasů: bruslaři {filled_sk}, brankáři {filled_g}.")
+    return filled_sk, filled_g
+
+
+def _fetch_many(fn, ids, workers=8):
+    """Zavolá fn(id) paralelně, chyby jednotlivých hráčů jen zaloguje."""
+    out = {}
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return out
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(fn, pid): pid for pid in ids}
+        for f in as_completed(futs):
+            pid = futs[f]
+            try:
+                out[pid] = f.result()
+            except Exception as exc:  # noqa: BLE001 - jeden hráč nesmí shodit celý report
+                print(f"[WARN] Načtení hráče {pid} selhalo: {exc}", file=sys.stderr)
+                out[pid] = None
+    return out
+
+
+def landing_subseason(pid, sid):
+    """Sezónní součty hráče z api-web.nhle.com/v1/player/{id}/landing (nezávislé na stats/rest)."""
+    data = get_json(LANDING_URL.format(pid))
+    fs = data.get("featuredStats") or {}
+    if str(fs.get("season")) != str(sid):
+        return None
+    return ((fs.get("regularSeason") or {}).get("subSeason")) or None
+
+
+def _has_sk(s):
+    return bool(s) and bool((s.get("gp") or 0) or (s.get("p") or 0))
+
+
+def _has_g(s):
+    return bool(s) and bool(s.get("gp") or 0)
+
+
+def ensure_season_stats(ss, sg, rs, rg, game_date):
+    """Poslední záchrana sezónních čísel: kdo stále chybí, dotáhne se z player/landing."""
+    sid = season_id(game_date)
+    sk_ids = [p["playerId"] for p in rs if p.get("playerId") and not _has_sk(ss.get(p["playerId"]))]
+    g_ids = [p["playerId"] for p in rg if p.get("playerId") and not _has_g(sg.get(p["playerId"]))]
+    if not sk_ids and not g_ids:
+        return 0
+    print(f"[INFO] Sezóna chybí u {len(sk_ids)} bruslařů a {len(g_ids)} brankářů, dotahuji z api-web (player/landing).")
+    got = _fetch_many(lambda pid: landing_subseason(pid, sid), sk_ids + g_ids)
+    added = 0
+    for pid in sk_ids:
+        sub = got.get(pid)
+        if not sub:
+            continue
+        gp = num(sub.get("gamesPlayed")) or 0
+        g = num(sub.get("goals")) or 0
+        a = num(sub.get("assists")) or 0
+        pts = num(sub.get("points"))
+        pts = g + a if pts is None else pts
+        if gp == 0 and pts == 0:
+            continue
+        ss[pid] = {"gp": gp, "g": g, "a": a, "p": pts}
+        added += 1
+    for pid in g_ids:
+        sub = got.get(pid)
+        if not sub:
+            continue
+        gp = num(sub.get("gamesPlayed")) or 0
+        if gp == 0:
+            continue
+        sv = sub.get("savePctg")
+        sg[pid] = {"gp": gp, "w": num(sub.get("wins")) or 0, "saves": 0, "sa": 0,
+                   "pct": float(sv) if sv is not None else None}
+        added += 1
+    print(f"[INFO] Z api-web doplněno {added} hráčů.")
+    return added
+
+
+def gamelog_history(ids, goalie, game_date, meta):
+    """Historie zápasů v sezóně z api-web game-log (použije se, když stats/rest historie vrátí prázdno)."""
+    sid = season_id(game_date)
+
+    def one(pid):
+        data = get_json(GAMELOG_URL.format(pid, sid))
+        rows = []
+        for g in data.get("gameLog") or []:
+            gd = g.get("gameDate")
+            if not gd or gd > game_date:
+                continue
+            base = {"playerId": pid, "gameId": g.get("gameId"), "gameDate": gd, "teamAbbrev": g.get("teamAbbrev")}
+            if goalie:
+                sa = g.get("shotsAgainst") or 0
+                ga = g.get("goalsAgainst") or 0
+                base.update({"shotsAgainst": sa, "goalsAgainst": ga, "saves": max(0, sa - ga),
+                             "wins": 1 if g.get("decision") == "W" else 0, "decision": g.get("decision")})
+            else:
+                gl, a = g.get("goals") or 0, g.get("assists") or 0
+                base.update({"goals": gl, "assists": a,
+                             "points": g.get("points") if g.get("points") is not None else gl + a,
+                             "plusMinus": g.get("plusMinus") or 0, "shots": g.get("shots") or 0,
+                             "penaltyMinutes": g.get("pim") or 0,
+                             "timeOnIcePerGame": toi_to_sec(g.get("toi")),
+                             "positionCode": (meta.get(pid) or {}).get("pos")})
+            rows.append(base)
+        return rows
+
+    out = []
+    for rows in _fetch_many(one, ids).values():
+        out.extend(rows or [])
+    print(f"[INFO] Game-log fallback ({'brankáři' if goalie else 'bruslaři'}): {len(out)} řádků zápasů.")
+    return out
 
 
 def career_map(game_date):
@@ -503,14 +638,21 @@ def career_map(game_date):
 
 
 def season_str(pid, goalie, ss, sg):
+    """Sezónní buňka tabulky. Bruslař: 'B (G+A) · zápasy z', brankář: 'zápasy z · výhry V · úspěšnost %'."""
     if goalie:
         s = sg.get(pid)
-        if not s:
+        if not s or not (s.get("gp") or 0):
             return "–"
-        pct = f"{s['saves'] / s['sa'] * 100:.1f}".replace(".", ",") if s["sa"] else "–"
-        return f"{s['w']} V · {pct} %"
+        pct = None
+        if s.get("sa"):
+            pct = s["saves"] / s["sa"] * 100
+        elif s.get("pct"):
+            v = float(s["pct"])
+            pct = v * 100 if v <= 1 else v
+        pct_txt = f" · {pct:.1f}".replace(".", ",") + " %" if pct is not None else ""
+        return f"{s['gp']} z · {s.get('w') or 0} V{pct_txt}"
     s = ss.get(pid)
-    if not s:
+    if not s or not ((s.get("gp") or 0) or (s.get("p") or 0)):
         return "–"
     g = s.get("g") or 0
     a = s.get("a") or 0
@@ -1156,7 +1298,7 @@ def best_line_of_week(by_player, g_hist, info, goalie_info, game_date):
     top_g = goalies[:1]
     if not (top_f or top_d or top_g):
         return None
-    return {"forwards": top_f, "defense": top_d, "goalies": top_g}
+    return {"forwards": top_f, "defense": top_d, "goalies": top_g, "start": start, "end": game_date}
 
 
 def weekly(by_player, ss, info, game_date):
@@ -1301,7 +1443,7 @@ def article(game_date, games, cards, rows, not_played):
     return out, facts_for(games)
 
 
-def compact_text(game_date, rows, upcoming):
+def compact_text(game_date, rows, upcoming, lb=None, top_scorers=None, line_of_week=None):
     head = f"🏒 NHL report — {cz_date(game_date)}"
     if not rows:
         text = head + "\n\n📊 Češi a Slováci v noci nehráli."
@@ -1315,6 +1457,21 @@ def compact_text(game_date, rows, upcoming):
                 lines.append(f'• {r["name"]} ({r["team"]}){live}: {r["g"]}+{r["a"]}={r["b"]} B, {r["pm"]}, {r["hits"]} hitů, '
                              f'{r["toi"]}, rating {fmt_rating(r["rating"])} | sezóna: {r["season"]}')
         text = head + "\n\n📊 Češi a Slováci:\n" + "\n".join(lines)
+    if lb:
+        text += "\n\n🏆 TOP 5 body v sezóně:\n" + "\n".join(
+            f'{r["rank"]}. {r["name"]} ({r["team"]}): {r["p"]} B ({r["g"]}+{r["a"]}), {r["gp"]} z' for r in lb)
+    if top_scorers:
+        text += "\n\n🎯 TOP 3 střelci v sezóně:\n" + "\n".join(
+            f'{r["rank"]}. {r["name"]} ({r["team"]}): {r["g"]} G, {r["p"]} B, {r["gp"]} z' for r in top_scorers)
+    if line_of_week:
+        lw = []
+        for r in line_of_week.get("forwards", []):
+            lw.append(f'F {r["name"]} ({r["team"]}): {r["p"]} B ({r["g"]}+{r["a"]}), {pm(r["pm"])}, {r["gp"]} z')
+        for r in line_of_week.get("defense", []):
+            lw.append(f'D {r["name"]} ({r["team"]}): {r["p"]} B ({r["g"]}+{r["a"]}), {pm(r["pm"])}, {r["gp"]} z')
+        for r in line_of_week.get("goalies", []):
+            lw.append(f'G {r["name"]} ({r["team"]}): {r["w"]} V, {r["pct"]} %, {r["gp"]} z')
+        text += "\n\n⭐ Nejlepší lajna týdne:\n" + "\n".join(lw)
     if upcoming:
         today_lines = []
         for u in upcoming:
@@ -1539,33 +1696,49 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
                       f'<span style="color:{C["mute"]};">· {m["from"]}. → {m["to"]}. místo</span></div>')
         moves_html = (f'<div style="font-size:11px;color:{C["gold"]};font-weight:800;letter-spacing:1px;text-transform:uppercase;'
                       f'margin:16px 0 6px;">Posun v žebříčku</div>{moves}') if moves else ""
-    line_html = ""
-    if line_of_week:
-        lrows = ""
-        for r in line_of_week.get("forwards", []):
-            lrows += ("<tr>" + td("Útočník (F)", "left")
-                      + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b>', "left")
-                      + td(e(tn(r["team"])), "left")
-                      + td(f'<b>{r["p"]} B</b> ({r["g"]}+{r["a"]}) · {pm(r["pm"])}')
-                      + td(e(r["gp"])) + "</tr>")
-        for r in line_of_week.get("defense", []):
-            lrows += ("<tr>" + td("Obránce (D)", "left")
-                      + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b>', "left")
-                      + td(e(tn(r["team"])), "left")
-                      + td(f'<b>{r["p"]} B</b> ({r["g"]}+{r["a"]}) · {pm(r["pm"])}')
-                      + td(e(r["gp"])) + "</tr>")
-        for r in line_of_week.get("goalies", []):
-            lrows += ("<tr>" + td("Brankář (G)", "left")
-                      + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b>', "left")
-                      + td(e(tn(r["team"])), "left")
-                      + td(f'<b>{r["w"]} V</b> · {r["saves"]}/{r["sa"]} ({r["pct"]} %)')
-                      + td(e(r["gp"])) + "</tr>")
-        ltable = (f'<table width="100%" style="border-collapse:collapse;"><tr>{th("Post","left")}{th("Hráč","left")}'
-                  f'{th("Tým","left")}{th("Výkony (7 dní)")}{th("Zápasů")}</tr>{lrows}</table>')
-        line_html = sec("⭐ Nejlepší lajna týdne (3F · 2D · 1G)", f'<div style="overflow-x:auto;">{ltable}</div>', "#22c55e")
-
         week = sec(f'Týden v kostce · {e(cz_date(wk["start"]))} – {e(d)}',
                    wtiles + f'<div style="overflow-x:auto;">{wtable}</div>' + moves_html, "#f472b6")
+
+    line_html = ""
+    if line_of_week:
+        def pcard(r, role, color):
+            if role == "G":
+                big = f'{e(r["w"])} V'
+                small = f'{e(r["pct"])} % · {e(r["saves"])}/{e(r["sa"])} zák. · {e(r["gp"])} z'
+            else:
+                big = f'{e(r["p"])} B'
+                small = f'{e(r["g"])}+{e(r["a"])} · {e(pm(r["pm"]))} · {e(r["gp"])} z'
+            return (f'<td style="width:33%;padding:5px;vertical-align:top;">'
+                    f'<div style="background:{C["bg"]};border:1px solid {C["line"]};border-top:3px solid {color};'
+                    f'border-radius:12px;padding:12px 6px;text-align:center;">'
+                    f'<div style="display:inline-block;background:{color};color:#0b1220;font-size:10px;font-weight:900;'
+                    f'border-radius:6px;padding:1px 8px;letter-spacing:.8px;">{role}</div>'
+                    f'<div style="font-size:13px;font-weight:800;color:#ffffff;margin-top:8px;line-height:1.25;">'
+                    f'{FLAG.get(r["nat"], "")} {e(r["name"])}</div>'
+                    f'<div style="font-size:11px;color:{C["mute"]};margin-top:2px;">{e(tn(r["team"]))}</div>'
+                    f'<div style="font-size:22px;font-weight:800;color:{color};margin-top:8px;">{big}</div>'
+                    f'<div style="font-size:11px;color:{C["text"]};margin-top:2px;">{small}</div></div></td>')
+
+        empty_cell = '<td style="width:33%;padding:5px;"></td>'
+        side = '<td style="width:17%;"></td>'
+        fw = [pcard(r, "F", "#38bdf8") for r in line_of_week.get("forwards", [])][:3]
+        df = [pcard(r, "D", "#a78bfa") for r in line_of_week.get("defense", [])][:2]
+        gl_ = [pcard(r, "G", "#fbbf24") for r in line_of_week.get("goalies", [])][:1]
+        formation = ""
+        if fw:
+            formation += "<tr>" + "".join(fw + [empty_cell] * (3 - len(fw))) + "</tr>"
+        if df:
+            formation += "<tr>" + side + "".join(df + [empty_cell] * (2 - len(df))) + side + "</tr>"
+        if gl_:
+            formation += "<tr>" + empty_cell + gl_[0] + empty_cell + "</tr>"
+        lstart = line_of_week.get("start")
+        lend = line_of_week.get("end") or game_date
+        period = f'{e(cz_date(lstart))} – {e(cz_date(lend))}' if lstart else "posledních 7 dní"
+        lnote = (f'<div style="font-size:11px;color:{C["mute"]};margin-top:8px;line-height:1.5;text-align:center;">'
+                 f'Období {period}. Útočníci a obránci podle bodů, gólů a +/-, brankář podle výher a úspěšnosti zákroků.</div>')
+        line_html = sec("⭐ Nejlepší lajna týdne (3F · 2D · 1G)",
+                        f'<table width="100%" style="border-collapse:collapse;table-layout:fixed;">{formation}</table>' + lnote,
+                        "#22c55e")
 
     if upcoming:
         ucards = ""
@@ -1715,6 +1888,47 @@ def send_mail(subject, html_body, plain, send_at=None, idem=None):
     return True
 
 
+def log_quick_check(rows, rs, rg, ss, sg, lb, top_scorers, line_of_week, expect_line, html_body):
+    """Rychlá kontrola běhu: sezóna v tabulce, žebříčky TOP 5 / TOP 3 a lajna týdne (stdout, varování na stderr)."""
+    def say(msg, warn=False):
+        print(msg, file=sys.stderr if warn else sys.stdout)
+
+    filled = [r for r in rows if r.get("season") not in (None, "", "–")]
+    empty = [r["name"] for r in rows if r.get("season") in (None, "", "–")]
+    say(f"[CHECK] Sezóna v tabulce: {len(filled)}/{len(rows)} hráčů má vyplněnou sezónu.")
+    if empty:
+        say(f"[CHECK][WARN] Bez sezóny zůstali: {', '.join(empty)}", warn=True)
+    sk_have = sum(1 for p in rs if _has_sk(ss.get(p.get("playerId"))))
+    g_have = sum(1 for p in rg if _has_g(sg.get(p.get("playerId"))))
+    say(f"[CHECK] Sezónní data v mapách: bruslaři {sk_have}/{len(rs)}, brankáři {g_have}/{len(rg)}.")
+
+    if lb:
+        ok_html = "TOP 5 v sezóně" in html_body
+        say(f"[CHECK] TOP 5 body: {len(lb)} řádků, v HTML: {'ano' if ok_html else 'NE'}.")
+        if not ok_html:
+            say("[CHECK][WARN] TOP 5 je v datech, ale chybí v HTML.", warn=True)
+    else:
+        say("[CHECK][WARN] TOP 5 body je PRÁZDNÝ (chybí sezónní data hráčů).", warn=True)
+    if top_scorers:
+        ok_html = "TOP 3 v sezóně" in html_body
+        say(f"[CHECK] TOP 3 střelci: {len(top_scorers)} řádků, v HTML: {'ano' if ok_html else 'NE'}.")
+        if not ok_html:
+            say("[CHECK][WARN] TOP 3 je v datech, ale chybí v HTML.", warn=True)
+    else:
+        say("[CHECK][WARN] TOP 3 střelci je PRÁZDNÝ (chybí sezónní data hráčů).", warn=True)
+
+    if line_of_week:
+        ok_html = "Nejlepší lajna týdne" in html_body
+        say(f"[CHECK] Lajna týdne: vygenerována ({len(line_of_week.get('forwards', []))}F + "
+            f"{len(line_of_week.get('defense', []))}D + {len(line_of_week.get('goalies', []))}G), v HTML: {'ano' if ok_html else 'NE'}.")
+        if not ok_html:
+            say("[CHECK][WARN] Lajna týdne je v datech, ale chybí v HTML.", warn=True)
+    elif expect_line:
+        say("[CHECK][WARN] Lajna týdne se NEVYGENEROVALA (sobota/WEEKLY=1, ale chybí historie za 7 dní).", warn=True)
+    else:
+        say("[CHECK] Lajna týdne: nevygenerována (není sobota ani WEEKLY=1), to je v pořádku.")
+
+
 def main():
     now = dt.datetime.now(PRAGUE)
     if os.environ.get("SCHEDULED_SEND") == "1" and (now.hour, now.minute) >= LATE_CUTOFF:
@@ -1775,7 +1989,14 @@ def main():
     sk_hist = fetch_history(game_date, "skater/summary")
     rt_hist = fetch_history(game_date, "skater/realtime")
     g_hist = fetch_history(game_date, "goalie/summary")
+    if not sk_hist and info:
+        print("[WARN] Historie bruslařů ze stats API je prázdná, skládám ji z api-web game-log.", file=sys.stderr)
+        sk_hist = gamelog_history(list(info), False, game_date, info)
+    if not g_hist and goalie_info:
+        print("[WARN] Historie brankářů ze stats API je prázdná, skládám ji z api-web game-log.", file=sys.stderr)
+        g_hist = gamelog_history(list(goalie_info), True, game_date, goalie_info)
     merge_season_from_history(ss, sg, sk_hist, g_hist)
+    ensure_season_stats(ss, sg, rs, rg, game_date)
     for r in rows:
         pid = r["p"].get("playerId")
         r["season"] = season_str(pid, r["goalie"], ss, sg)
@@ -1813,10 +2034,11 @@ def main():
         "goals": sum((g["awayTeam"].get("score") or 0) + (g["homeTeam"].get("score") or 0) for g in games),
         "points": sum(r["b"] for r in rows if not r["goalie"] and isinstance(r["b"], int)),
     }
-    compact = compact_text(game_date, rows, upcoming)
+    compact = compact_text(game_date, rows, upcoming, lb, top_scorers, line_of_week)
     html_body = to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young, not_played,
                         late, prev_date, top_scorers, line_of_week)
     subject = f"🏒 NHL report — {cz_date(game_date)}"
+    log_quick_check(rows, rs, rg, ss, sg, lb, top_scorers, line_of_week, is_saturday_week, html_body)
     if os.environ.get("DRY_RUN") == "1":
         open("preview.html", "w", encoding="utf-8").write(html_body)
         print(compact)
