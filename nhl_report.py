@@ -1154,15 +1154,33 @@ def top_goalscorers(ss, info, top=3):
     return [
         {
             "rank": i + 1,
+            "pid": pid,
             "name": info[pid]["name"],
             "team": info[pid]["team"],
             "nat": info[pid]["nat"],
             "g": ss[pid]["g"],
             "p": ss[pid]["p"],
             "gp": ss[pid]["gp"],
+            "ppg": ss[pid].get("ppg"),
         }
         for i, pid in enumerate(order)
     ]
+
+
+def attach_pp_goals(top_scorers, game_date):
+    """Doplní střelcům z TOP 3 sezónní góly v přesilovce (player/landing, powerPlayGoals)."""
+    if not top_scorers:
+        return
+    sid = season_id(game_date)
+    got = _fetch_many(lambda pid: landing_subseason(pid, sid), [r["pid"] for r in top_scorers if r.get("pid")])
+    n = 0
+    for r in top_scorers:
+        sub = got.get(r.get("pid")) or {}
+        v = num(sub.get("powerPlayGoals"))
+        if v is not None:
+            r["ppg"] = v
+            n += 1
+    print(f"[INFO] PP góly u TOP 3 střelců: {n}/{len(top_scorers)}.")
 
 
 def form_facts(by_player, info, game_date):
@@ -1822,6 +1840,19 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
                   f'margin:14px 0 8px;">Zajímavosti noci</div>{fs}') if facts else ""
     summary = sec("Co se stalo", tiles + ps + facts_html)
 
+    def shots_cell(r):
+        """Bruslař: počet střel. Brankář: zákroky/střely a pod tím úspěšnost."""
+        if r["goalie"]:
+            m_ = re.match(r"(\d+)/(\d+) zák\. \(([^)]*)\)", str(r["shots"]))
+            if m_:
+                return (f'{e(m_.group(1))}/{e(m_.group(2))}<br><span style="font-size:10px;color:{C["mute"]};">'
+                        f'{e(m_.group(3))}</span>')
+        return e(r["shots"])
+
+    def adv_val(r, key):
+        v = (r.get("adv") or {}).get(key)
+        return "–" if v is None else e(v)
+
     body = ""
     for r in rows:
         name_cell = (f"<b>{e(r['name'])}</b>" + ("<br><small>brankář</small>" if r["goalie"] else "")
@@ -1831,10 +1862,11 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
         body += ("<tr>" + td(name_cell, "left")
                  + td(f'{FLAG.get(r["nat"], "")} {e(r["nat"])}', "left") + td(f'{e(r["team"])} vs {e(r["opp"])}', "left")
                  + td(e(r["res"]) + wl_of(r)) + td(e(r["g"])) + td(e(r["a"])) + td(f"<b>{e(r['b'])}</b>") + td(e(r["pm"]))
-                 + td(e(r["shots"])) + td(e(r["hits"])) + td(e(r["faceoffs"])) + td(e(r["toi"])) + td(rating_cell(r))
+                 + td(shots_cell(r)) + td(adv_val(r, "ppg")) + td(e(r["hits"])) + td(adv_val(r, "blk"))
+                 + td(e(r["faceoffs"])) + td(e(r["toi"])) + td(rating_cell(r))
                  + td(f"<b title=\"Aktuální sezóna: body (G+A)\">{e(r['season'])}</b>") + "</tr>")
     table = (f'<table width="100%" style="border-collapse:collapse;"><tr>{th("Hráč","left")}{th("Národ","left")}{th("Zápas","left")}'
-             f'{th("Výsledek")}{th("G")}{th("A")}{th("B")}{th("+/-")}{th("Střely / zákroky")}{th("Hity")}{th("Buly")}{th("Čas")}'
+             f'{th("Výsledek")}{th("G")}{th("A")}{th("B")}{th("+/-")}{th("Střely")}{th("PP G")}{th("Hity")}{th("Bloky")}{th("Buly")}{th("Čas")}'
              f'{th("Rating")}{th("Sezóna (B · G+A)")}</tr>{body}</table>') if rows \
         else f'<p style="color:{C["mute"]};">Žádný Čech ani Slovák v noci nenastoupil.</p>'
     perf_note = f'<div style="font-size:11px;color:{C["mute"]};margin-top:8px;">Sezóna (B · G+A) = aktuální sezónní součet bodů (góly + asistence) a odehraných zápasů.</div>'
@@ -1910,10 +1942,11 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
                       + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b>', "left")
                       + td(e(tn(r["team"])), "left")
                       + td(f'<b>{e(r["g"])}</b>')
+                      + td("–" if r.get("ppg") is None else e(r["ppg"]))
                       + td(e(r["p"]))
                       + td(e(r["gp"])) + "</tr>")
         stable = (f'<table width="100%" style="border-collapse:collapse;"><tr>{th("#","left")}{th("Hráč","left")}{th("Tým","left")}'
-                  f'{th("Góly")}{th("Body")}{th("Zápasů")}</tr>{srows}</table>')
+                  f'{th("Góly")}{th("z toho PP")}{th("Body")}{th("Zápasů")}</tr>{srows}</table>')
         scorers_html = sec("Nejlepší střelci CZ / SK · TOP 3 v sezóně", f'<div style="overflow-x:auto;">{stable}</div>', "#38bdf8")
 
     week = ""
@@ -2026,24 +2059,6 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
         moves_html = sec("🔁 Přesuny NHL ↔ AHL", mitems + f'<div style="font-size:11px;color:{C["mute"]};line-height:1.5;">'
                          f'Podle změn v NHL soupiskách oproti včerejšku. Důvod (zranění, waivers, farma) API neuvádí.</div>', "#f59e0b")
 
-    # --- pokročilé údaje
-    adv_html = ""
-    adv_rows = [r for r in rows if not r["goalie"] and r.get("adv")]
-    if adv_rows:
-        dash = lambda v: "–" if v is None else e(v)
-        arows = ""
-        for r in adv_rows:
-            a = r["adv"]
-            tkgv = f'{dash(a["tk"])} / {dash(a["gv"])}' if (a.get("tk") is not None or a.get("gv") is not None) else "–"
-            arows += ("<tr>" + td(f'{FLAG.get(r["nat"], "")} <b>{e(r["name"])}</b><br><span style="font-size:11px;color:{C["mute"]};">{e(tn(r["team"]))}</span>', "left")
-                      + td(e(r["toi"])) + td(e(r["shots"])) + td(dash(a.get("ppg"))) + td(e(r["hits"]))
-                      + td(dash(a.get("blk"))) + td(tkgv) + "</tr>")
-        atable = (f'<table width="100%" style="border-collapse:collapse;"><tr>{th("Hráč","left")}{th("Čas")}{th("Střely")}{th("PP góly")}'
-                  f'{th("Hity")}{th("Bloky")}{th("Zisky / ztráty")}</tr>{arows}</table>'
-                  f'<div style="font-size:11px;color:{C["mute"]};margin-top:8px;line-height:1.5;">Čas = čas na ledě, PP góly = góly v přesilovce, '
-                  f'Zisky / ztráty = takeaways / giveaways. Chybějící údaj = API ho k zápasu nevrátilo.</div>')
-        adv_html = sec("📊 Pokročilé údaje", f'<div style="overflow-x:auto;">{atable}</div>', "#38bdf8")
-
     # --- forma hráčů
     form_html = ""
     if ex.get("form"):
@@ -2111,7 +2126,7 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
             + preheader +
             f'<table width="100%" style="background:{C["bg"]};"><tr><td align="center" style="padding:24px 12px;">'
             f'<table width="100%" style="max-width:720px;border-collapse:collapse;">'
-            + header + summary + moves_html + perf + adv_html + form_html + late_html + young_html + board + scorers_html + absent_html + line_html + week + today + night + ahl_html
+            + header + summary + moves_html + perf + form_html + late_html + young_html + board + scorers_html + absent_html + line_html + week + today + night + ahl_html
             + f'<tr><td style="font-size:11px;color:{C["mute"]};text-align:center;padding-top:4px;">Data: veřejné NHL API · odesláno automaticky v {SEND_HOUR:02d}:{SEND_MINUTE:02d} (Europe/Prague)</td></tr>'
             f'</table></td></tr></table></body></html>')
 
@@ -2263,7 +2278,6 @@ def log_extras_check(extras, roster_ok, had_state, html_body):
     say(f"[CHECK] Forma hráčů: {len(form)} řádků, v HTML: {'ano' if 'Forma hráčů' in html_body else 'ne'}.")
     if not form:
         say("[CHECK][WARN] Forma hráčů je prázdná (chybí historie zápasů, nebo nikdo nesplňuje kritéria).", warn=True)
-    say(f"[CHECK] Pokročilé údaje v HTML: {'ano' if 'Pokročilé údaje' in html_body else 'ne (nikdo nehrál)'}.")
     if not had_state:
         say("[CHECK] Přesuny NHL/AHL: žádný uložený stav (první běh nebo se stav neukládá), přesuny se začnou hlásit od příště.")
     elif not roster_ok:
@@ -2363,6 +2377,7 @@ def main():
 
     lb = leaderboard(ss, info, last_night)
     top_scorers = top_goalscorers(ss, info, top=3)
+    attach_pp_goals(top_scorers, game_date)
     form = form_facts(by_player, info, game_date) if by_player else []
     is_saturday_week = os.environ.get("WEEKLY") == "1" or now.weekday() == 5
     is_week = is_saturday_week or now.weekday() == 6
