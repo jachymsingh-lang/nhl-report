@@ -75,8 +75,31 @@ def norm(s):
 
 def get_json(url, params=None):
     r = requests.get(url, params=params, timeout=30, headers={"User-Agent": "nhl-agent"})
+    # NHL stats API od 17. 12. 2026 odmítá některé filtry (400 "Unsupported request (SEASON)").
+    # Když dotaz selže a nemá gameTypeId, zkusíme ho jednou znovu s "gameTypeId=2 and" na začátku.
+    if (r.status_code == 400 and params and url.startswith(STATS_URL)
+            and "gameTypeId" not in str(params.get("cayenneExp", ""))):
+        print(f"[WARN] NHL stats API vrátilo 400 ({r.text[:120]}), zkouším dotaz s gameTypeId=2.", file=sys.stderr)
+        p = {**params, "cayenneExp": "gameTypeId=2 and " + params["cayenneExp"]}
+        r = requests.get(url, params=p, timeout=30, headers={"User-Agent": "nhl-agent"})
     r.raise_for_status()
     return r.json()
+
+
+def season_range(sid):
+    """Filtr sezóny v novém tvaru, který NHL stats API přijímá (seasonId=X už nefunguje)."""
+    return f"seasonId<={sid} and seasonId>={sid}"
+
+
+def day_exp(date):
+    """Filtr zápasů Čechů a Slováků v daném dni."""
+    return (f'gameDate>="{date}" and gameDate<="{date}" and {season_range(season_id(date))} '
+            f'and nationalityCode in {NAT}')
+
+
+def bio_exp(game_date):
+    """Filtr soupisek Čechů a Slováků v dané sezóně."""
+    return f"{season_range(season_id(game_date))} and nationalityCode in {NAT}"
 
 
 def get_all(url, params, page=100, max_pages=80):
@@ -267,7 +290,7 @@ def season_maps(game_date):
     """Sezónní statistiky Čechů a Slováků (součet přes všechny týmy, za které hráč hrál)."""
     sid = season_id(game_date)
     base = {"isAggregate": "false", "isGame": "false", "limit": "300"}
-    exp = f"seasonId={sid} and gameTypeId=2 and nationalityCode in {NAT}"
+    exp = f"gameTypeId=2 and {season_range(sid)} and nationalityCode in {NAT}"
     ss, sg = {}, {}
     try:
         for p in get_json(f"{STATS_URL}/skater/summary", {**base, "cayenneExp": exp}).get("data", []):
@@ -320,8 +343,8 @@ def season_str(pid, goalie, ss, sg):
 
 def fetch(game_date):
     score = get_json(SCORE_URL + game_date)
-    day = f'gameDate>="{game_date}" and gameDate<="{game_date}" and nationalityCode in {NAT}'
-    bio = f"seasonId={season_id(game_date)} and nationalityCode in {NAT}"
+    day = day_exp(game_date)
+    bio = bio_exp(game_date)
     base = {"isAggregate": "false", "isGame": "true", "limit": "100"}
     bbase = {"isAggregate": "false", "isGame": "false", "limit": "200"}
     skaters = get_json(f"{STATS_URL}/skater/summary", {**base, "cayenneExp": day}).get("data", [])
@@ -346,7 +369,7 @@ def fetch_history(game_date, report="skater/summary"):
     """Všechny zápasy českých a slovenských hráčů v základní části do daného dne (série, týden, rating)."""
     y = int(season_id(game_date)[:4])
     exp = (f'gameDate>="{y}-09-01" and gameDate<="{game_date}" and gameTypeId=2 '
-           f'and nationalityCode in {NAT}')
+           f'and {season_range(season_id(game_date))} and nationalityCode in {NAT}')
     try:
         return get_all(f"{STATS_URL}/{report}",
                        {"isAggregate": "false", "isGame": "true", "cayenneExp": exp})
@@ -613,7 +636,7 @@ def late_games_report(prev_date, natmap):
     if not late:
         return []
 
-    day = f'gameDate>="{prev_date}" and gameDate<="{prev_date}" and nationalityCode in {NAT}'
+    day = day_exp(prev_date)
     base = {"isAggregate": "false", "isGame": "true", "limit": "100", "cayenneExp": day}
     try:
         sk = get_json(f"{STATS_URL}/skater/summary", base).get("data", [])
@@ -1318,7 +1341,7 @@ def wait_for_data(game_date, deadline):
     Skončí nejpozději v `deadline`; pak se pošle to, co je k dispozici (rozehrané zápasy průběžně)."""
     cz_teams = set()
     try:
-        bio = f"seasonId={season_id(game_date)} and nationalityCode in {NAT}"
+        bio = bio_exp(game_date)
         bbase = {"isAggregate": "false", "isGame": "false", "limit": "200", "cayenneExp": bio}
         for rep in ("skater/bios", "goalie/bios"):
             for p in get_json(f"{STATS_URL}/{rep}", bbase).get("data", []):
@@ -1328,7 +1351,7 @@ def wait_for_data(game_date, deadline):
         print(f"[WARN] Čekání přeskočeno, soupisky se nepodařilo načíst: {exc}", file=sys.stderr)
         return
 
-    day = f'gameDate>="{game_date}" and gameDate<="{game_date}" and nationalityCode in {NAT}'
+    day = day_exp(game_date)
     base = {"isAggregate": "false", "isGame": "true", "limit": "100", "cayenneExp": day}
     final_since = None
     while True:
@@ -1519,4 +1542,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        # když report spadne (např. změna NHL API), pošli aspoň e-mail s chybou, ať o tom víš
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        try:
+            send_mail("⚠️ NHL report se nepodařilo sestavit",
+                      f"<p>Report spadl na chybě: {_html.escape(str(exc))}</p>",
+                      f"Report spadl na chybě: {exc}")
+        except Exception as exc2:
+            print(f"[ERROR] e-mail o chybě selhal: {exc2}", file=sys.stderr)
+        raise
