@@ -1257,7 +1257,7 @@ def best_line_of_week(by_player, g_hist, info, goalie_info, game_date):
         meta = info[pid]
         pos = (meta.get("pos") or "").upper()
         item = {
-            "name": meta["name"], "team": meta["team"], "nat": meta["nat"], "pos": pos or "F",
+            "pid": pid, "name": meta["name"], "team": meta["team"], "nat": meta["nat"], "pos": pos or "F",
             "gp": st["gp"], "g": st["g"], "a": st["a"], "p": st["p"], "pm": st["pm"],
             "score": st["score"],
         }
@@ -1286,7 +1286,7 @@ def best_line_of_week(by_player, g_hist, info, goalie_info, game_date):
         sa = st["sa"]
         sv_pct = (st["saves"] / sa) if sa else 0.0
         goalies.append({
-            "name": meta["name"], "team": meta["team"], "nat": meta["nat"], "pos": "G",
+            "pid": pid, "name": meta["name"], "team": meta["team"], "nat": meta["nat"], "pos": "G",
             "gp": st["gp"], "w": st["w"], "saves": st["saves"], "sa": sa,
             "pct": f"{sv_pct * 100:.1f}".replace(".", ",") if sa else "–",
             "score": st["w"] * 10 + sv_pct * 20,
@@ -1299,6 +1299,28 @@ def best_line_of_week(by_player, g_hist, info, goalie_info, game_date):
     if not (top_f or top_d or top_g):
         return None
     return {"forwards": top_f, "defense": top_d, "goalies": top_g, "start": start, "end": game_date}
+
+
+def attach_headshots(line_of_week, game_date):
+    """Přidá hráčům z lajny týdne URL fotky (headshot z player/landing, jinak odvozená z NHL assets)."""
+    if not line_of_week:
+        return
+    sid = season_id(game_date)
+    items = [r for k in ("forwards", "defense", "goalies") for r in line_of_week.get(k, [])]
+
+    def one(pid):
+        return get_json(LANDING_URL.format(pid)).get("headshot")
+
+    got = _fetch_many(one, [r["pid"] for r in items if r.get("pid")])
+    n = 0
+    for r in items:
+        url = got.get(r.get("pid"))
+        if not url and r.get("pid") and r.get("team"):
+            url = f"https://assets.nhle.com/mugs/nhl/{sid}/{r['team']}/{r['pid']}.png"
+        if url:
+            r["photo"] = url
+            n += 1
+    print(f"[INFO] Fotky lajny týdne: {n}/{len(items)} hráčů.")
 
 
 def weekly(by_player, ss, info, game_date):
@@ -1704,22 +1726,32 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
         def pcard(r, role, color):
             if role == "G":
                 big = f'{e(r["w"])} V'
-                small = f'{e(r["pct"])} % · {e(r["saves"])}/{e(r["sa"])} zák. · {e(r["gp"])} z'
+                small = f'{e(r["pct"])} % · {e(r["gp"])} z'
             else:
                 big = f'{e(r["p"])} B'
                 small = f'{e(r["g"])}+{e(r["a"])} · {e(pm(r["pm"]))} · {e(r["gp"])} z'
-            return (f'<td style="width:33%;padding:5px;vertical-align:top;">'
-                    f'<div style="background:{C["bg"]};border:1px solid {C["line"]};border-top:3px solid {color};'
-                    f'border-radius:12px;padding:12px 6px;text-align:center;">'
-                    f'<div style="display:inline-block;background:{color};color:#0b1220;font-size:10px;font-weight:900;'
-                    f'border-radius:6px;padding:1px 8px;letter-spacing:.8px;">{role}</div>'
-                    f'<div style="font-size:13px;font-weight:800;color:#ffffff;margin-top:8px;line-height:1.25;">'
+            parts = [x for x in re.split(r"\s+", r["name"]) if x]
+            initials = e("".join(x[0] for x in (parts[:1] + parts[-1:])).upper())
+            ring = f'width:54px;height:54px;border-radius:50%;border:2px solid {color};background:#1f2b45;margin:0 auto;'
+            if r.get("photo"):
+                avatar = (f'<img src="{e(r["photo"])}" width="54" height="54" alt="{e(r["name"])}" '
+                          f'style="display:block;{ring}object-fit:cover;">')
+            else:
+                avatar = (f'<div style="{ring}line-height:54px;text-align:center;font-size:16px;font-weight:800;'
+                          f'color:{color};">{initials}</div>')
+            return (f'<td style="width:33%;padding:4px;vertical-align:top;">'
+                    f'<div style="background:linear-gradient(180deg,#16233d,{C["bg"]});border:1px solid {C["line"]};'
+                    f'border-radius:12px;padding:9px 4px 8px;text-align:center;">'
+                    f'{avatar}'
+                    f'<div style="font-size:12px;font-weight:800;color:#ffffff;margin-top:6px;line-height:1.2;">'
                     f'{FLAG.get(r["nat"], "")} {e(r["name"])}</div>'
-                    f'<div style="font-size:11px;color:{C["mute"]};margin-top:2px;">{e(tn(r["team"]))}</div>'
-                    f'<div style="font-size:22px;font-weight:800;color:{color};margin-top:8px;">{big}</div>'
-                    f'<div style="font-size:11px;color:{C["text"]};margin-top:2px;">{small}</div></div></td>')
+                    f'<div style="font-size:10px;color:{C["mute"]};margin-top:3px;">'
+                    f'<span style="background:{color};color:#0b1220;font-weight:900;border-radius:4px;padding:0 5px;">{role}</span>'
+                    f' {e(r["team"])}</div>'
+                    f'<div style="font-size:17px;font-weight:800;color:{color};margin-top:5px;">{big}</div>'
+                    f'<div style="font-size:10px;color:{C["text"]};margin-top:1px;">{small}</div></div></td>')
 
-        empty_cell = '<td style="width:33%;padding:5px;"></td>'
+        empty_cell = '<td style="width:33%;padding:4px;"></td>'
         side = '<td style="width:17%;"></td>'
         fw = [pcard(r, "F", "#38bdf8") for r in line_of_week.get("forwards", [])][:3]
         df = [pcard(r, "D", "#a78bfa") for r in line_of_week.get("defense", [])][:2]
@@ -1737,7 +1769,8 @@ def to_html(game_date, paras, facts, cards, rows, upcoming, stats, lb, wk, young
         lnote = (f'<div style="font-size:11px;color:{C["mute"]};margin-top:8px;line-height:1.5;text-align:center;">'
                  f'Období {period}. Útočníci a obránci podle bodů, gólů a +/-, brankář podle výher a úspěšnosti zákroků.</div>')
         line_html = sec("⭐ Nejlepší lajna týdne (3F · 2D · 1G)",
-                        f'<table width="100%" style="border-collapse:collapse;table-layout:fixed;">{formation}</table>' + lnote,
+                        f'<div style="max-width:440px;margin:0 auto;background:#0e1a30;border:1px solid {C["line"]};border-radius:14px;padding:6px;">'
+                        f'<table width="100%" style="border-collapse:collapse;table-layout:fixed;">{formation}</table></div>' + lnote,
                         "#22c55e")
 
     if upcoming:
@@ -2021,6 +2054,8 @@ def main():
     is_week = is_saturday_week or now.weekday() == 6
     wk = weekly(by_player, ss, info, game_date) if (is_week and by_player) else None
     line_of_week = best_line_of_week(by_player, g_hist, info, goalie_info, game_date) if (is_saturday_week and by_player) else None
+
+    attach_headshots(line_of_week, game_date)
 
     late = late_games_report(prev_date, natmap, fullname)
     if late:
