@@ -1,28 +1,51 @@
 {
  "ahl_ids": [
-  "8483488",
-  "8483511",
-  "8482933",
-  "8482867",
-  "8483687",
-  "8484164",
-  "8484195",
-  "8484222",
-  "8484616",
   "8484400",
-  "8484393",
-  "8484229",
+  "8484195",
   "8484497",
-  "8484790",
   "8484933",
+  "8483687",
+  "8483488",
+  "8484616",
+  "8482867",
+  "8484164",
   "8484935",
+  "8484222",
+  "8484229",
+  "8484393",
   "8485080",
-  "8483669",
+  "8484790",
+  "8482933",
+  "8483511",
   "8482877",
+  "8483669",
   "8485545",
   "8483930"
  ],
- "moves": [],
+ "moves": [
+  {
+   "club": "Henderson Silver Knights",
+   "date": "2026-12-27",
+   "from_ahl": false,
+   "league": "AHL",
+   "name": "Viliam Kmec",
+   "nat": "SVK",
+   "pid": 8485138,
+   "team": "VGK",
+   "type": "up"
+  },
+  {
+   "club": "Providence Bruins",
+   "date": "2026-12-27",
+   "from_ahl": false,
+   "league": "AHL",
+   "name": "Simon Zajicek",
+   "nat": "CZE",
+   "pid": 8485538,
+   "team": "BOS",
+   "type": "up"
+  }
+ ],
  "prospects": {
   "players": {
    "8481028": {
@@ -236,7 +259,7 @@
     "org": "MIN"
    }
   },
-  "updated": "2026-12-19"
+  "updated": "2026-12-27"
  },
  "roster": {
   "8475462": {
@@ -383,6 +406,18 @@
    "nat": "CZE",
    "team": "BOS"
   },
+  "8485138": {
+   "goalie": false,
+   "name": "Viliam Kmec",
+   "nat": "SVK",
+   "team": "VGK"
+  },
+  "8485538": {
+   "goalie": true,
+   "name": "Simon Zajicek",
+   "nat": "CZE",
+   "team": "BOS"
+  },
   "8485545": {
    "goalie": true,
    "name": "Michal Postava",
@@ -390,5 +425,5 @@
    "team": "DET"
   }
  },
- "updated": "2026-12-23"
+ "updated": "2026-12-27"
 }
