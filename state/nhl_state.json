@@ -1,22 +1,22 @@
 {
  "ahl_ids": [
-  "8482933",
-  "8483511",
-  "8482867",
   "8483488",
+  "8483511",
+  "8482933",
+  "8482867",
+  "8484195",
+  "8484222",
+  "8484393",
+  "8484229",
   "8484164",
   "8483687",
-  "8484222",
-  "8484229",
-  "8484393",
-  "8484195",
   "8484400",
   "8484616",
-  "8484790",
   "8484497",
-  "8485080",
   "8484933",
+  "8484790",
   "8484935",
+  "8485080",
   "8483669",
   "8485138",
   "8485538",
@@ -46,6 +46,26 @@
    "pid": 8485538,
    "team": "BOS",
    "type": "up"
+  },
+  {
+   "club": "Hartford Wolf Pack",
+   "date": "2026-12-29",
+   "league": "AHL",
+   "name": "Adam Sýkora",
+   "nat": "SVK",
+   "pid": 8483669,
+   "team": "NYR",
+   "type": "down"
+  },
+  {
+   "club": "Providence Bruins",
+   "date": "2026-12-29",
+   "league": "AHL",
+   "name": "Simon Zajicek",
+   "nat": "CZE",
+   "pid": 8485538,
+   "team": "BOS",
+   "type": "down"
   }
  ],
  "prospects": {
@@ -396,12 +416,6 @@
    "nat": "CZE",
    "team": "CGY"
   },
-  "8483669": {
-   "goalie": false,
-   "name": "Adam Sýkora",
-   "nat": "SVK",
-   "team": "NYR"
-  },
   "8483930": {
    "goalie": false,
    "name": "Ivan Ivan",
@@ -414,12 +428,6 @@
    "nat": "SVK",
    "team": "VGK"
   },
-  "8485538": {
-   "goalie": true,
-   "name": "Simon Zajicek",
-   "nat": "CZE",
-   "team": "BOS"
-  },
   "8485545": {
    "goalie": true,
    "name": "Michal Postava",
@@ -427,5 +435,5 @@
    "team": "DET"
   }
  },
- "updated": "2026-12-28"
+ "updated": "2026-12-29"
 }
